@@ -14,7 +14,7 @@ COLMAP is a general-purpose Structure-from-Motion (SfM) and Multi-View Stereo (M
 | cmake/Find*.cmake | Custom find modules |
 | src/colmap/ | Primary C++ source (see Architecture below) |
 | src/pycolmap/ | pybind11 C++ bindings |
-| src/thirdparty/ | Bundled (VLFeat, SiftGPU, PoissonRecon, LSD) and fetched (PoseLib, faiss, ONNX Runtime) |
+| src/thirdparty/ | Bundled (VLFeat, cusift, PoissonRecon, LSD) and fetched (PoseLib, faiss, ONNX Runtime) |
 | python/pycolmap/ | Python package (__init__.py, utilities) |
 | python/CMakeLists.txt | scikit-build-core build for pycolmap |
 | doc/ | Sphinx/RST documentation |
@@ -205,10 +205,10 @@ scripts/format/python.sh
 
 | Library | Role | Gate |
 |---------|------|------|
-| CUDA | GPU PatchMatch, SiftGPU, Ceres GPU BA | CUDA_ENABLED |
+| CUDA | GPU PatchMatch, cusift GPU SIFT, Ceres GPU BA | CUDA_ENABLED |
 | ONNX Runtime | ALIKED, LightGlue neural features | ONNX_ENABLED |
 | Qt5/6 | GUI | GUI_ENABLED |
-| OpenGL/GLEW | 3D visualization, SiftGPU | OPENGL_ENABLED |
+| OpenGL/GLEW | 3D visualization | OPENGL_ENABLED |
 | CGAL | Delaunay meshing | CGAL_ENABLED |
 
 ### Bundled (src/thirdparty/)
@@ -216,6 +216,6 @@ scripts/format/python.sh
 | Library | Role |
 |---------|------|
 | VLFeat | CPU SIFT |
-| SiftGPU | GPU SIFT |
+| cusift | GPU SIFT (CUDA) |
 | PoissonRecon | Surface reconstruction |
 | LSD | Line detection |

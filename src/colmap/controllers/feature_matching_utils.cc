@@ -30,6 +30,7 @@
 #include "colmap/controllers/feature_matching_utils.h"
 
 #include "colmap/estimators/two_view_geometry.h"
+#include "colmap/feature/cusift_matcher.h"
 #include "colmap/feature/sift.h"
 #include "colmap/feature/utils.h"
 #include "colmap/util/cuda.h"
@@ -93,6 +94,9 @@ void FeatureMatcherWorker::Run() {
   // of descriptors for any image over the whole database.
   matching_options_.max_num_matches = std::min<int>(
       matching_options_.max_num_matches, cache_->MaxNumKeypoints());
+  if (matching_options_.cusift) {
+    matching_options_.cusift->reserve_max_num_matches = true;
+  }
 
   std::unique_ptr<FeatureMatcher> matcher =
       FeatureMatcher::Create(matching_options_);
@@ -287,6 +291,11 @@ FeatureMatcherController::FeatureMatcherController(
           matching_options.skip_geometric_verification &&
           !matching_options.guided_matching),
       is_setup_(false) {
+  // Brute-force SIFT matching runs on the CPU: schedule it as
+  // a CPU matcher (one worker per thread), whatever use_gpu says.
+  if (matching_options_.type == FeatureMatcherType::SIFT_BRUTEFORCE) {
+    matching_options_.use_gpu = false;
+  }
   THROW_CHECK(matching_options_.Check());
   THROW_CHECK(geometry_options_.Check());
   THROW_CHECK_EQ(geometry_options_.ransac_options.num_threads, 1)

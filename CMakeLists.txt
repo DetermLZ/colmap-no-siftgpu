@@ -39,6 +39,7 @@ option(OPENMP_ENABLED "Whether to enable OpenMP parallelization" ON)
 option(IPO_ENABLED "Whether to enable interprocedural optimization" ON)
 option(CUDA_ENABLED "Whether to enable CUDA, if available" ON)
 option(HIP_ENABLED "Whether to enable AMD GPU support via HIP/ROCm" OFF)
+option(CUSIFT_ENABLED "Whether to build cusift (CUDA SIFT; needs CUDA >= 11.2 with cuBLAS and CMake >= 3.17)" ON)
 
 if(CUDA_ENABLED AND HIP_ENABLED)
     message(FATAL_ERROR "CUDA and HIP cannot be enabled at the same time")
@@ -344,7 +345,6 @@ if(LSD_ENABLED)
     COLMAP_ADD_SOURCE_DIR(src/thirdparty/LSD THIRDPARTY_LSD_SRCS *.h *.c)
 endif()
 COLMAP_ADD_SOURCE_DIR(src/thirdparty/PoissonRecon THIRDPARTY_POISSON_RECON_SRCS *.h *.cpp *.inl)
-COLMAP_ADD_SOURCE_DIR(src/thirdparty/SiftGPU THIRDPARTY_SIFT_GPU_SRCS *.h *.cpp *.cu)
 COLMAP_ADD_SOURCE_DIR(src/thirdparty/VLFeat THIRDPARTY_VLFEAT_SRCS *.h *.c *.tc)
 
 # Add all of the source files to a regular library target, as using a custom
@@ -370,7 +370,6 @@ if(ALL_SOURCE_TARGET)
         ${UI_SRCS}
         ${UTIL_SRCS}
         ${THIRDPARTY_POISSON_RECON_SRCS}
-        ${THIRDPARTY_SIFT_GPU_SRCS}
         ${THIRDPARTY_VLFEAT_SRCS}
     )
 
@@ -473,10 +472,9 @@ if(CUDA_ENABLED OR HIP_ENABLED)
         list(APPEND COLMAP_EXPORT_LIBS colmap_mvs_cuda)
     endif()
 endif()
-if(GPU_ENABLED)
-    list(APPEND COLMAP_EXPORT_LIBS
-         colmap_sift_gpu
-    )
+if(CUSIFT_ENABLED)
+    # Third-party; CUDA only (not built for HIP).
+    list(APPEND COLMAP_EXPORT_LIBS colmap_cusift)
 endif()
 if(FETCH_POSELIB)
     list(APPEND COLMAP_EXPORT_LIBS PoseLib)

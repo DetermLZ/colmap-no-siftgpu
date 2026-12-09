@@ -43,6 +43,7 @@ namespace colmap {
 struct SiftMatchingOptions;
 struct AlikedMatchingOptions;
 struct LomaMatchingOptions;
+struct CusiftMatchingOptions;
 
 struct FeatureMatchingTypeOptions {
   explicit FeatureMatchingTypeOptions();
@@ -50,6 +51,7 @@ struct FeatureMatchingTypeOptions {
   std::shared_ptr<SiftMatchingOptions> sift;
   std::shared_ptr<AlikedMatchingOptions> aliked;
   std::shared_ptr<LomaMatchingOptions> loma;
+  std::shared_ptr<CusiftMatchingOptions> cusift;
 
   FeatureMatchingTypeOptions(const FeatureMatchingTypeOptions& other);
   FeatureMatchingTypeOptions& operator=(

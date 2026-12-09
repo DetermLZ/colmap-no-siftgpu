@@ -407,6 +407,11 @@ class FeatureExtractorController : public Thread {
          extraction_options_.sift->estimate_affine_shape)) {
       worker_extraction_options.use_gpu = false;
     }
+    // SIFT extraction runs on the CPU (VLFeat): schedule it as a CPU
+    // extractor (one worker per thread), whatever use_gpu says.
+    if (extraction_options_.type == FeatureExtractorType::SIFT) {
+      worker_extraction_options.use_gpu = false;
+    }
 
     if (worker_extraction_options.use_gpu) {
       std::vector<int> gpu_indices =

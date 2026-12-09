@@ -68,7 +68,7 @@ struct SiftExtractionOptions {
   bool upright = false;
 
   // Whether to adapt the feature detection depending on the image darkness.
-  // Note that this feature is only available in the OpenGL SiftGPU version.
+  // Not available in the CPU implementation; kept for option compatibility.
   bool darkness_adaptivity = false;
 
   // Domain-size pooling parameters. Domain-size pooling computes an average
@@ -102,10 +102,8 @@ struct SiftExtractionOptions {
 
 // Create a Sift feature extractor based on the provided options. The same
 // feature extractor instance can be used to extract features for multiple
-// images in the same thread. Note that, for GPU based extraction, a OpenGL
-// context must be made current in the thread of the caller. If the gpu_index is
-// not -1, the CUDA version of SiftGPU is used, which produces slightly
-// different results than the OpenGL implementation.
+// images in the same thread. SIFT extraction runs on the CPU (VLFeat);
+// use the CUSIFT type for GPU extraction.
 std::unique_ptr<FeatureExtractor> CreateSiftFeatureExtractor(
     const FeatureExtractionOptions& options);
 
@@ -135,6 +133,31 @@ struct SiftMatchingOptions {
   }();
 
   bool Check() const;
+};
+
+// SIFT descriptors have 128 dimensions and are normalized to length 512 (with
+// quantization errors).
+constexpr int kSiftDescriptorDim = 128;
+constexpr int kSqSiftDescriptorNorm = 512 * 512;
+
+// Acceptance of a one-way SIFT match from the best and second-best candidate
+// of a query, as every SIFT matcher in COLMAP applies it: the best candidate
+// must lie within max_distance and pass Lowe's ratio test against the second
+// best (strictly, so that best == second is rejected).
+struct SiftMatchAcceptance {
+  float max_ratio = 0.8f;
+  float max_distance = 0.7f;
+
+  // Candidates as inner products with the query, compared as the angles
+  // acos(dot / kSqSiftDescriptorNorm); max_distance is in radians. A query
+  // without a second candidate passes 0 (angle pi/2), and a best dot <= 0 is
+  // no candidate, as in the brute-force matcher.
+  bool AcceptsAngular(float best_dot, float second_best_dot) const;
+
+  // Candidates as squared L2 distances to the query in the descriptors' own
+  // scale; max_distance is in unit-vector distance. A query without a second
+  // candidate passes FLT_MAX, as in the index matcher.
+  bool AcceptsL2(float best_sq_dist, float second_best_sq_dist) const;
 };
 
 std::unique_ptr<FeatureMatcher> CreateSiftFeatureMatcher(

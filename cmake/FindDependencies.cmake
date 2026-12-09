@@ -290,6 +290,7 @@ if(CUDA_ENABLED)
 
             declare_imported_cuda_target(cudart ${CUDA_LIBRARIES})
             declare_imported_cuda_target(curand ${CUDA_LIBRARIES})
+            declare_imported_cuda_target(cublas ${CUDA_LIBRARIES})
 
             set(CUDAToolkit_VERSION "${CUDA_VERSION_STRING}")
             set(CUDAToolkit_BIN_DIR "${CUDA_TOOLKIT_ROOT_DIR}/bin")
@@ -297,8 +298,22 @@ if(CUDA_ENABLED)
             message(STATUS "Disabling CUDA support (not found)")
         endif()
     else()
+        # This fork targets RTX 20 and newer: Turing (75), Ampere (86),
+        # Ada (89) and Blackwell (120). Set before enable_language(CUDA),
+        # which otherwise picks the compiler's default architecture.
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES "75;86;89;120")
+        endif()
         find_package(CUDAToolkit QUIET)
         if(CUDAToolkit_FOUND)
+            # This fork has no SiftGPU and is built and tested with CUDA 13
+            # only.
+            if(CUDAToolkit_VERSION VERSION_LESS "13.0")
+                message(FATAL_ERROR
+                    "CUDA ${CUDAToolkit_VERSION} found, but this COLMAP fork "
+                    "requires CUDA >= 13.0. Install CUDA 13.0 or newer, or "
+                    "configure with -DCUDA_ENABLED=OFF.")
+            endif()
             set(CUDA_FOUND ON)
             enable_language(CUDA)
         else()
@@ -396,6 +411,32 @@ if(CUDA_ENABLED AND CUDA_FOUND)
                     "archs: ${CMAKE_CUDA_ARCHITECTURES})")
 else()
     set(CUDA_ENABLED OFF)
+endif()
+
+# cusift needs CUDA >= 11.2 (for its memory pool), cuBLAS (for its matcher) and
+# CMake >= 3.17. Otherwise it is disabled and the rest of COLMAP builds as
+# before. The legacy (CMake < 3.17) branch above still declares CUDA::cublas
+# for projects that use an installed COLMAP built with cusift.
+if(CUSIFT_ENABLED)
+    if(NOT CUDA_ENABLED)
+        message(STATUS "Disabling cusift (requires CUDA)")
+        set(CUSIFT_ENABLED OFF)
+    elseif(CMAKE_VERSION VERSION_LESS 3.17)
+        message(STATUS "Disabling cusift (requires CMake >= 3.17)")
+        set(CUSIFT_ENABLED OFF)
+    elseif(CUDAToolkit_VERSION VERSION_LESS "11.2")
+        message(STATUS "Disabling cusift (requires CUDA >= 11.2, found "
+                       "${CUDAToolkit_VERSION})")
+        set(CUSIFT_ENABLED OFF)
+    elseif(NOT TARGET CUDA::cublas)
+        message(STATUS "Disabling cusift (requires cuBLAS)")
+        set(CUSIFT_ENABLED OFF)
+    else()
+        message(STATUS "Enabling cusift")
+        list(APPEND COLMAP_COMPILE_DEFINITIONS COLMAP_CUSIFT_ENABLED)
+    endif()
+else()
+    message(STATUS "Disabling cusift")
 endif()
 
 if(ONNX_ENABLED)

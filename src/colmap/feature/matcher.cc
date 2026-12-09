@@ -30,6 +30,7 @@
 #include "colmap/feature/matcher.h"
 
 #include "colmap/feature/aliked.h"
+#include "colmap/feature/cusift_matcher.h"
 #include "colmap/feature/loma.h"
 #include "colmap/feature/onnx_matchers.h"
 #include "colmap/feature/sift.h"
@@ -49,7 +50,8 @@ void ThrowUnknownFeatureMatcherType(FeatureMatcherType type) {
 FeatureMatchingTypeOptions::FeatureMatchingTypeOptions()
     : sift(std::make_shared<SiftMatchingOptions>()),
       aliked(std::make_shared<AlikedMatchingOptions>()),
-      loma(std::make_shared<LomaMatchingOptions>()) {}
+      loma(std::make_shared<LomaMatchingOptions>()),
+      cusift(std::make_shared<CusiftMatchingOptions>()) {}
 
 FeatureMatchingTypeOptions::FeatureMatchingTypeOptions(
     const FeatureMatchingTypeOptions& other) {
@@ -61,6 +63,9 @@ FeatureMatchingTypeOptions::FeatureMatchingTypeOptions(
   }
   if (other.loma) {
     loma = std::make_shared<LomaMatchingOptions>(*other.loma);
+  }
+  if (other.cusift) {
+    cusift = std::make_shared<CusiftMatchingOptions>(*other.cusift);
   }
 }
 
@@ -84,6 +89,11 @@ FeatureMatchingTypeOptions& FeatureMatchingTypeOptions::operator=(
   } else {
     loma.reset();
   }
+  if (other.cusift) {
+    cusift = std::make_shared<CusiftMatchingOptions>(*other.cusift);
+  } else {
+    cusift.reset();
+  }
   return *this;
 }
 
@@ -93,11 +103,8 @@ FeatureMatchingOptions::FeatureMatchingOptions(FeatureMatcherType type)
 bool FeatureMatchingOptions::RequiresOpenGL() const {
   switch (type) {
     case FeatureMatcherType::SIFT_BRUTEFORCE: {
-#ifdef COLMAP_CUDA_ENABLED
+      // SIFT runs on the CPU (VLFeat); no OpenGL context is needed.
       return false;
-#else
-      return use_gpu;
-#endif
     }
     case FeatureMatcherType::SIFT_LIGHTGLUE:
     case FeatureMatcherType::ALIKED_BRUTEFORCE:
@@ -108,6 +115,7 @@ bool FeatureMatchingOptions::RequiresOpenGL() const {
     case FeatureMatcherType::LOMA_R:
     case FeatureMatcherType::LOMA_L:
     case FeatureMatcherType::LOMA_G:
+    case FeatureMatcherType::CUSIFT_GEMM:
       return false;
     default:
       ThrowUnknownFeatureMatcherType(type);
@@ -139,6 +147,23 @@ bool FeatureMatchingOptions::Check() const {
     case FeatureMatcherType::LOMA_L:
     case FeatureMatcherType::LOMA_G:
       return THROW_CHECK_NOTNULL(loma)->Check();
+    case FeatureMatcherType::CUSIFT_GEMM:
+#if !defined(COLMAP_CUSIFT_ENABLED)
+      LOG(ERROR) << "COLMAP was built without cusift (CUSIFT_ENABLED, which "
+                    "needs CUDA >= 11.2).";
+      return false;
+#else
+      // No CPU implementation to fall back to.
+      if (!use_gpu) {
+        LOG(ERROR) << "cusift feature matching requires GPU. Consider "
+                      "setting the feature matcher type to SIFT_BRUTEFORCE.";
+        return false;
+      }
+      // Not supported by CUSIFT_GEMM.
+      CHECK_OPTION(!guided_matching);
+      return THROW_CHECK_NOTNULL(sift)->Check() &&
+             THROW_CHECK_NOTNULL(cusift)->Check();
+#endif
     default:
       LOG(ERROR) << "Unknown feature matcher type: " << type;
       return false;
@@ -162,6 +187,8 @@ std::unique_ptr<FeatureMatcher> FeatureMatcher::Create(
     case FeatureMatcherType::LOMA_L:
     case FeatureMatcherType::LOMA_G:
       return CreateLomaFeatureMatcher(options);
+    case FeatureMatcherType::CUSIFT_GEMM:
+      return CreateCusiftFeatureMatcher(options);
     default:
       ThrowUnknownFeatureMatcherType(options.type);
   }

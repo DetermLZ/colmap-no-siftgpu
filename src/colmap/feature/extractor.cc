@@ -30,6 +30,7 @@
 #include "colmap/feature/extractor.h"
 
 #include "colmap/feature/aliked.h"
+#include "colmap/feature/cusift.h"
 #include "colmap/feature/loma.h"
 #include "colmap/feature/sift.h"
 #include "colmap/util/misc.h"
@@ -48,7 +49,8 @@ void ThrowUnknownFeatureExtractorType(FeatureExtractorType type) {
 FeatureExtractionTypeOptions::FeatureExtractionTypeOptions()
     : sift(std::make_shared<SiftExtractionOptions>()),
       aliked(std::make_shared<AlikedExtractionOptions>()),
-      loma(std::make_shared<LomaExtractionOptions>()) {}
+      loma(std::make_shared<LomaExtractionOptions>()),
+      cusift(std::make_shared<CusiftExtractionOptions>()) {}
 
 FeatureExtractionTypeOptions::FeatureExtractionTypeOptions(
     const FeatureExtractionTypeOptions& other) {
@@ -60,6 +62,9 @@ FeatureExtractionTypeOptions::FeatureExtractionTypeOptions(
   }
   if (other.loma) {
     loma = std::make_shared<LomaExtractionOptions>(*other.loma);
+  }
+  if (other.cusift) {
+    cusift = std::make_shared<CusiftExtractionOptions>(*other.cusift);
   }
 }
 
@@ -83,6 +88,11 @@ FeatureExtractionTypeOptions& FeatureExtractionTypeOptions::operator=(
   } else {
     loma.reset();
   }
+  if (other.cusift) {
+    cusift = std::make_shared<CusiftExtractionOptions>(*other.cusift);
+  } else {
+    cusift.reset();
+  }
   return *this;
 }
 
@@ -92,6 +102,7 @@ FeatureExtractionOptions::FeatureExtractionOptions(FeatureExtractorType type)
 bool FeatureExtractionOptions::RequiresRGB() const {
   switch (type) {
     case FeatureExtractorType::SIFT:
+    case FeatureExtractorType::CUSIFT:
       return false;
     case FeatureExtractorType::ALIKED_N16ROT:
     case FeatureExtractorType::ALIKED_N32:
@@ -112,12 +123,10 @@ bool FeatureExtractionOptions::RequiresOpenGL() const {
           sift->force_covariant_extractor) {
         return false;
       }
-#ifdef COLMAP_CUDA_ENABLED
+      // SIFT runs on the CPU (VLFeat); no OpenGL context is needed.
       return false;
-#else
-      return use_gpu;
-#endif
     }
+    case FeatureExtractorType::CUSIFT:  // CUDA only, no OpenGL path.
     case FeatureExtractorType::ALIKED_N16ROT:
     case FeatureExtractorType::ALIKED_N32:
     case FeatureExtractorType::LOMA_B:
@@ -135,6 +144,7 @@ int FeatureExtractionOptions::EffMaxImageSize() const {
   } else {
     switch (type) {
       case FeatureExtractorType::SIFT:
+      case FeatureExtractorType::CUSIFT:
         return 3200;
       case FeatureExtractorType::ALIKED_N16ROT:
       case FeatureExtractorType::ALIKED_N32:
@@ -161,6 +171,22 @@ bool FeatureExtractionOptions::Check() const {
   switch (type) {
     case FeatureExtractorType::SIFT:
       return THROW_CHECK_NOTNULL(sift)->Check();
+    case FeatureExtractorType::CUSIFT:
+#if !defined(COLMAP_CUSIFT_ENABLED)
+      LOG(ERROR) << "COLMAP was built without cusift (CUSIFT_ENABLED, which "
+                    "needs CUDA >= 11.2).";
+      return false;
+#else
+      // No CPU implementation to fall back to.
+      if (!use_gpu) {
+        LOG(ERROR) << "cusift feature extraction requires GPU. Consider "
+                      "setting the feature extractor type to SIFT.";
+        return false;
+      }
+      return THROW_CHECK_NOTNULL(sift)->Check() &&
+             THROW_CHECK_NOTNULL(cusift)->Check() &&
+             CheckCusiftSiftOptions(*sift);
+#endif
     case FeatureExtractorType::ALIKED_N16ROT:
     case FeatureExtractorType::ALIKED_N32:
       return THROW_CHECK_NOTNULL(aliked)->Check();
@@ -178,6 +204,8 @@ std::unique_ptr<FeatureExtractor> FeatureExtractor::Create(
   switch (options.type) {
     case FeatureExtractorType::SIFT:
       return CreateSiftFeatureExtractor(options);
+    case FeatureExtractorType::CUSIFT:
+      return CreateCusiftFeatureExtractor(options);
     case FeatureExtractorType::ALIKED_N16ROT:
     case FeatureExtractorType::ALIKED_N32:
       return CreateAlikedFeatureExtractor(options);
