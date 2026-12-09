@@ -50,6 +50,12 @@ unset(CHOLMOD_INCLUDE_DIRS)
 unset(CHOLMOD_LIBRARIES)
 
 find_package(CHOLMOD CONFIG QUIET)
+# SuiteSparse's own config names the target SuiteSparse::CHOLMOD. Use it, so
+# that a static CHOLMOD brings its dependencies (AMD, COLAMD, ...) with it.
+if(NOT TARGET CHOLMOD::CHOLMOD AND TARGET SuiteSparse::CHOLMOD)
+    add_library(CHOLMOD::CHOLMOD INTERFACE IMPORTED)
+    target_link_libraries(CHOLMOD::CHOLMOD INTERFACE SuiteSparse::CHOLMOD)
+endif()
 if(TARGET CHOLMOD::CHOLMOD)
     set(CHOLMOD_FOUND TRUE)
     message(STATUS "Found CHOLMOD")
