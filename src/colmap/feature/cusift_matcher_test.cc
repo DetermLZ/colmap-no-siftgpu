@@ -7,6 +7,8 @@
 #include "colmap/feature/sift.h"
 #include "colmap/feature/sift_test_utils.h"
 #include "colmap/feature/utils.h"
+#include "colmap/geometry/essential_matrix.h"
+#include "colmap/geometry/rigid3.h"
 #include "colmap/math/random.h"
 #include "colmap/scene/camera.h"
 #include "colmap/util/cache.h"
@@ -17,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -171,31 +174,6 @@ INSTANTIATE_TEST_SUITE_P(CusiftCrossCheckMode,
                          [](const auto& info) {
                            return info.param ? "ReverseRatio" : "MutualOnly";
                          });
-
-TEST(CusiftFeatureMatcher, RejectsGuidedMatching) {
-  FeatureMatchingOptions options = CreateCusiftMatchingOptions();
-  options.guided_matching = true;
-  // Rejected as a bad option, before the guided pass constructs the matcher on
-  // a worker thread, and again by the constructor for callers that skip it.
-  EXPECT_FALSE(options.Check());
-  if (GetNumCudaDevices() == 0) GTEST_SKIP() << "No CUDA device available";
-  EXPECT_THAT([&]() { CreateCusiftFeatureMatcher(options); },
-              testing::ThrowsMessage<std::invalid_argument>(
-                  testing::HasSubstr("invalid options for the cusift")));
-  // And a matcher created for unguided matching refuses a guided pass.
-  options.guided_matching = false;
-  auto matcher = THROW_CHECK_NOTNULL(CreateCusiftFeatureMatcher(options));
-  TwoViewGeometry two_view_geometry;
-  EXPECT_THAT(
-      [&]() {
-        matcher->MatchGuided(/*max_error=*/4.0,
-                             FeatureMatcher::Image{},
-                             FeatureMatcher::Image{},
-                             &two_view_geometry);
-      },
-      testing::ThrowsMessage<std::invalid_argument>(
-          testing::HasSubstr("Guided matching not supported")));
-}
 
 TEST(CusiftFeatureMatcher, ConstructorRejectsInvalidOptions) {
   if (GetNumCudaDevices() == 0) GTEST_SKIP() << "No CUDA device available";
@@ -978,6 +956,238 @@ TEST(CusiftMatcherParity, SingleCandidateFollowsTheReference) {
   auto cu_matcher = THROW_CHECK_NOTNULL(
       CreateCusiftFeatureMatcher(CreateCusiftMatchingOptions(lenient)));
   EXPECT_TRUE(MatchToSet(*cu_matcher, single(0), single(3)).empty());
+}
+
+// GUIDED MATCHING.
+
+enum class GuideModel { ESSENTIAL, FUNDAMENTAL, HOMOGRAPHY };
+
+struct GuidedPair {
+  Camera camera;
+  FeatureMatcher::Image image1;
+  FeatureMatcher::Image image2;
+  TwoViewGeometry geometry;
+};
+
+// Two views of n scene points under a known model. Image2 holds 2n features:
+// feature j < n is the true partner of feature j of image1 (every fourth one
+// pushed well off the model), and feature n + j is a decoy with nearly the
+// same descriptor at a random position. Unguided, the decoy makes almost every
+// match fail the ratio test; guided, the decoy is off the model and the true
+// partner wins. The essential-matrix camera is distorted, so that guiding on
+// pixels would be wrong.
+std::unique_ptr<GuidedPair> CreateGuidedPair(const GuideModel model,
+                                             const size_t n,
+                                             const int seed) {
+  auto pair = std::make_unique<GuidedPair>();
+  if (model == GuideModel::ESSENTIAL) {
+    pair->camera =
+        Camera::CreateFromModelId(1, CameraModelId::kOpenCV, 500.0, 640, 480);
+    pair->camera.params[4] = -0.1;    // k1
+    pair->camera.params[5] = 0.02;    // k2
+    pair->camera.params[6] = 0.001;   // p1
+    pair->camera.params[7] = -0.001;  // p2
+  } else {
+    pair->camera = Camera::CreateFromModelId(
+        1, CameraModelId::kSimplePinhole, 500.0, 640, 480);
+  }
+  const Camera& camera = pair->camera;
+  const Rigid3d cam2_from_cam1(
+      Eigen::Quaterniond(Eigen::AngleAxisd(0.1, Eigen::Vector3d::UnitY())),
+      Eigen::Vector3d(1.0, 0.1, 0.05));
+  Eigen::Matrix3d H;
+  H << 0.98, 0.03, 12.0, -0.02, 1.01, -7.0, 1e-5, -2e-5, 1.0;
+
+  std::mt19937 rng(1000 + seed);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  auto keypoints1 = std::make_shared<FeatureKeypoints>(n);
+  auto keypoints2 = std::make_shared<FeatureKeypoints>(2 * n);
+  for (size_t i = 0; i < n; ++i) {
+    Eigen::Vector2d p1;
+    Eigen::Vector2d p2;
+    if (model == GuideModel::HOMOGRAPHY) {
+      p1 = Eigen::Vector2d(40 + 560 * unit(rng), 40 + 400 * unit(rng));
+      p2 = (H * p1.homogeneous()).hnormalized();
+    } else {
+      const double z = 4.0 + 4.0 * unit(rng);
+      const Eigen::Vector3d point1(
+          z * (unit(rng) - 0.5) * 0.9, z * (unit(rng) - 0.5) * 0.7, z);
+      p1 = camera.ImgFromCam(point1).value();
+      p2 = camera.ImgFromCam(cam2_from_cam1 * point1).value();
+    }
+    // Within half a pixel of the model, or far off it.
+    const double radius =
+        (i % 4 == 3) ? 30.0 + 20.0 * unit(rng) : 0.5 * unit(rng);
+    const double angle = 2.0 * M_PI * unit(rng);
+    p2 += radius * Eigen::Vector2d(std::cos(angle), std::sin(angle));
+    (*keypoints1)[i] =
+        FeatureKeypoint(static_cast<float>(p1.x()), static_cast<float>(p1.y()));
+    (*keypoints2)[i] =
+        FeatureKeypoint(static_cast<float>(p2.x()), static_cast<float>(p2.y()));
+    (*keypoints2)[n + i] = FeatureKeypoint(static_cast<float>(640 * unit(rng)),
+                                           static_cast<float>(480 * unit(rng)));
+  }
+
+  const FeatureDescriptors descriptors1 =
+      CreateDescriptorsWithVaryingNorms(n, seed);
+  FeatureDescriptors descriptors2(FeatureExtractorType::SIFT,
+                                  FeatureDescriptorsData(2 * n, 128));
+  descriptors2.data.topRows(n) = CreatePerturbedCopy(descriptors1, seed).data;
+  descriptors2.data.bottomRows(n) =
+      CreatePerturbedCopy(descriptors1, seed + 1).data;
+
+  pair->image1 = {1,
+                  &pair->camera,
+                  keypoints1,
+                  std::make_shared<FeatureDescriptors>(descriptors1)};
+  pair->image2 = {2,
+                  &pair->camera,
+                  keypoints2,
+                  std::make_shared<FeatureDescriptors>(descriptors2)};
+
+  TwoViewGeometry& geometry = pair->geometry;
+  if (model == GuideModel::HOMOGRAPHY) {
+    geometry.config = TwoViewGeometry::PLANAR;
+    geometry.H = H;
+  } else {
+    geometry.E = EssentialMatrixFromPose(cam2_from_cam1);
+    geometry.F = FundamentalFromEssentialMatrix(
+        camera.CalibrationMatrix(), *geometry.E, camera.CalibrationMatrix());
+    geometry.config = model == GuideModel::ESSENTIAL
+                          ? TwoViewGeometry::CALIBRATED
+                          : TwoViewGeometry::UNCALIBRATED;
+  }
+  return pair;
+}
+
+std::set<std::pair<point2D_t, point2D_t>> MatchGuidedToSet(
+    FeatureMatcher& matcher, const GuidedPair& pair, const double max_error) {
+  TwoViewGeometry geometry = pair.geometry;
+  // Stale inliers of the verification pass, which the matcher must replace.
+  geometry.inlier_matches.emplace_back(0, 0);
+  matcher.MatchGuided(max_error, pair.image1, pair.image2, &geometry);
+  std::set<std::pair<point2D_t, point2D_t>> out;
+  for (const auto& m : geometry.inlier_matches) {
+    out.emplace(m.point2D_idx1, m.point2D_idx2);
+  }
+  EXPECT_EQ(out.size(), geometry.inlier_matches.size());
+  return out;
+}
+
+// Every match joins a feature to its partner or, where chance puts it on the
+// model, to its decoy. A homography pins the position, so there only the
+// partners left on the model can match.
+void ExpectGuidedMatchesFollowTheModel(
+    const std::set<std::pair<point2D_t, point2D_t>>& matches,
+    const GuideModel model,
+    const size_t n) {
+  for (const auto& [idx1, idx2] : matches) {
+    EXPECT_EQ(idx1, idx2 % n);
+    if (model == GuideModel::HOMOGRAPHY) {
+      EXPECT_EQ(idx1, idx2);
+      EXPECT_NE(idx1 % 4, 3);
+    }
+  }
+}
+
+class CusiftGuidedMatchingTest : public ::testing::TestWithParam<GuideModel> {};
+
+// The guided pass must select the same matches as COLMAP's CPU guided matcher,
+// which works on L2 distances as cusift's default does. Sizes straddle the
+// 512-column tile.
+TEST_P(CusiftGuidedMatchingTest, MatchesTheCpuGuidedMatcher) {
+  if (GetNumCudaDevices() == 0) GTEST_SKIP() << "No CUDA device available";
+  constexpr double kMaxError = 4.0;
+  FeatureMatchingOptions reference(FeatureMatcherType::SIFT_BRUTEFORCE);
+  reference.use_gpu = false;
+  reference.sift->cpu_brute_force_matcher = true;
+  FeatureMatchingOptions options = CreateCusiftMatchingOptions();
+  options.guided_matching = true;
+  ASSERT_TRUE(options.Check());
+  for (const size_t n : {5u, 150u, 400u}) {
+    for (int seed = 1; seed <= 3; ++seed) {
+      const auto pair = CreateGuidedPair(GetParam(), n, seed);
+      auto matcher = THROW_CHECK_NOTNULL(CreateCusiftFeatureMatcher(options));
+      const auto got = MatchGuidedToSet(*matcher, *pair, kMaxError);
+      const auto want = MatchGuidedToSet(
+          *THROW_CHECK_NOTNULL(CreateSiftFeatureMatcher(reference)),
+          *pair,
+          kMaxError);
+      EXPECT_EQ(got, want) << "n=" << n << " seed=" << seed << " (got "
+                           << got.size() << " vs " << want.size() << ")";
+      if (n < 100) continue;
+      // Non-vacuity: the guide decides most matches of this fixture.
+      EXPECT_GT(want.size(), n / 2);
+      EXPECT_LT(MatchToSet(*matcher, pair->image1, pair->image2).size(),
+                want.size() / 2);
+      ExpectGuidedMatchesFollowTheModel(got, GetParam(), n);
+    }
+  }
+}
+
+// The angular metric has no CPU guided reference: on this fixture the guide
+// must recover the pairs on the model that the decoys hide.
+TEST_P(CusiftGuidedMatchingTest, AngularFindsTheTruePairs) {
+  if (GetNumCudaDevices() == 0) GTEST_SKIP() << "No CUDA device available";
+  FeatureMatchingOptions options = CreateCusiftAngularMatchingOptions();
+  options.guided_matching = true;
+  const size_t n = 400;
+  const auto pair = CreateGuidedPair(GetParam(), n, /*seed=*/1);
+  auto matcher = THROW_CHECK_NOTNULL(CreateCusiftFeatureMatcher(options));
+  const auto got = MatchGuidedToSet(*matcher, *pair, /*max_error=*/4.0);
+  // The fixture's shorter descriptors fail the angular max distance, which
+  // assumes a fixed norm, with or without a guide.
+  EXPECT_GT(got.size(), n / 4);
+  EXPECT_LT(MatchToSet(*matcher, pair->image1, pair->image2).size(),
+            got.size() / 2);
+  ExpectGuidedMatchesFollowTheModel(got, GetParam(), n);
+}
+
+INSTANTIATE_TEST_SUITE_P(CusiftGuideModel,
+                         CusiftGuidedMatchingTest,
+                         ::testing::Values(GuideModel::ESSENTIAL,
+                                           GuideModel::FUNDAMENTAL,
+                                           GuideModel::HOMOGRAPHY),
+                         [](const auto& info) {
+                           switch (info.param) {
+                             case GuideModel::ESSENTIAL:
+                               return "Essential";
+                             case GuideModel::FUNDAMENTAL:
+                               return "Fundamental";
+                             default:
+                               return "Homography";
+                           }
+                         });
+
+TEST(CusiftFeatureMatcher, GuidedMatchingWithoutModelOrFeatures) {
+  if (GetNumCudaDevices() == 0) GTEST_SKIP() << "No CUDA device available";
+  FeatureMatchingOptions options = CreateCusiftMatchingOptions();
+  options.guided_matching = true;
+  auto matcher = THROW_CHECK_NOTNULL(CreateCusiftFeatureMatcher(options));
+  auto pair = CreateGuidedPair(GuideModel::FUNDAMENTAL, 50, /*seed=*/1);
+  EXPECT_GT(MatchGuidedToSet(*matcher, *pair, 4.0).size(), 0);
+  // A pair the verification left without a model loses its inliers.
+  pair->geometry.config = TwoViewGeometry::DEGENERATE;
+  EXPECT_EQ(MatchGuidedToSet(*matcher, *pair, 4.0).size(), 0);
+  pair->geometry.config = TwoViewGeometry::UNCALIBRATED;
+  // An image without features.
+  pair->image1.keypoints = std::make_shared<FeatureKeypoints>(0);
+  pair->image1.descriptors =
+      std::make_shared<FeatureDescriptors>(CreateEmptyDescriptors());
+  EXPECT_EQ(MatchGuidedToSet(*matcher, *pair, 4.0).size(), 0);
+}
+
+// Keypoints and descriptors must be index-aligned.
+TEST(CusiftFeatureMatcher, GuidedMatchingRejectsMisalignedKeypoints) {
+  if (GetNumCudaDevices() == 0) GTEST_SKIP() << "No CUDA device available";
+  FeatureMatchingOptions options = CreateCusiftMatchingOptions();
+  options.guided_matching = true;
+  auto matcher = THROW_CHECK_NOTNULL(CreateCusiftFeatureMatcher(options));
+  auto pair = CreateGuidedPair(GuideModel::FUNDAMENTAL, 50, /*seed=*/1);
+  pair->image1.keypoints = std::make_shared<FeatureKeypoints>(49);
+  TwoViewGeometry geometry = pair->geometry;
+  EXPECT_THROW(matcher->MatchGuided(4.0, pair->image1, pair->image2, &geometry),
+               std::invalid_argument);
 }
 
 TEST(SiftMatchAcceptance, AngularRejectsRunnerUpAsCloseAsBest) {

@@ -51,8 +51,10 @@ float SqDistanceFromGemmKey(float sq_norm, float key);
 // they are ranked on the raw inner product with COLMAP's fixed 512^2
 // descriptor norm, as COLMAP's brute-force matcher and SiftGPU do.
 // max_num_matches keeps the first matches in image1 keypoint order, as SiftGPU
-// does. Guided matching is not supported. Returns nullptr if COLMAP was built
-// without cusift (CUSIFT_ENABLED, which needs CUDA >= 11.2).
+// does. Guided matching repeats the search with the pairs that are off the
+// verified two-view model demoted to the worst distance, on the same models,
+// residuals and thresholds as COLMAP's CPU matcher. Returns nullptr if COLMAP
+// was built without cusift (CUSIFT_ENABLED, which needs CUDA >= 11.2).
 //
 // The matcher is bound to the GPU named by options.gpu_index, which Create
 // makes the calling thread's current device (BindCusiftDevice); Match binds

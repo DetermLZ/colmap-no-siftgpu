@@ -62,11 +62,7 @@ order of addition.
 **Unsupported options are rejected, not ignored.** cusift supports
 `first_octave` 0 or -1 and `octave_resolution` 3, and throws on
 `estimate_affine_shape`, `domain_size_pooling`, `upright`,
-`darkness_adaptivity` and `force_covariant_extractor`. The `high` and
-`extreme` presets of `automatic_reconstructor` turn on affine shape, DSP and
-guided matching, so with `--feature cusift` the reconstructor switches those
-off. Only `low` and `medium` therefore run identical settings for
-`--feature sift` and `--feature cusift`.
+`darkness_adaptivity` and `force_covariant_extractor`.
 
 ## Matcher
 
@@ -92,6 +88,19 @@ cusift matches them all and caps the matches.
 `FeatureMatcherType::SIFT_BRUTEFORCE` with `use_gpu = 0` is *not* an exact
 reference by default: with `cpu_brute_force_matcher = 0` it searches a faiss
 IVF index approximately. Set `cpu_brute_force_matcher = 1` when comparing.
+
+**Guided matching.** With `--FeatureMatching.guided_matching 1` every
+verified pair is matched a second time, and a kernel between the GEMM and the
+reductions demotes each candidate that is off the pair's two-view model by
+more than `TwoViewGeometry.max_error` pixels to the worst distance. The models
+and residuals are those of COLMAP's CPU guided matcher (`sift.cc`,
+`SiftCPUFeatureMatcher::MatchGuided`): the tangent Sampson error under the
+essential matrix when the intrinsics are known, the Sampson error under the
+fundamental matrix otherwise, and the transfer error under the homography for
+planar and panoramic pairs. With `distance_type L2` the result is the CPU
+guided matcher's match set; the residuals are evaluated in fp32 on the device,
+so a candidate within rounding of the threshold can fall on the other side.
+This code is not part of the upstream cusift contribution.
 
 **Speed.** The GEMM writes the n1 x n2 similarity matrix to device memory and
 reads it back for each reduction, so the matcher is memory-bound and somewhat

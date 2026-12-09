@@ -183,6 +183,71 @@ __global__ void ColTop2(const float* __restrict__ sim, int n1, int tw,
   }
 }
 
+// Guided matching: overwrites the similarity of every pair of the tile that
+// fails the geometric test with the value whose reduction key is the worst
+// distance: inner product 0 under kAngular, and under kL2 the inner product
+// that puts the pair at squared distance 512^2,
+//   sim = (|q|^2 + |c|^2 - 512^2) / 2,
+// in both the row key (2 sim - |c|^2) and the column key (2 sim - |q|^2).
+// Exact in fp32: the three terms are integers below 2^24. One thread per
+// pair, grid-stride.
+struct GuideParams {
+  float m[9];
+  float maxSqError;
+  int type;
+};
+
+__device__ __forceinline__ bool GuideRejects(const float* __restrict__ a,
+                                             const float* __restrict__ b,
+                                             const GuideParams& p) {
+  if (a[9] == 0.0f || b[9] == 0.0f) return true;
+  const float* m = p.m;
+  if (p.type == kGemmGuideHomography) {
+    const float x = m[0] * a[0] + m[1] * a[1] + m[2];
+    const float y = m[3] * a[0] + m[4] * a[1] + m[5];
+    const float z = m[6] * a[0] + m[7] * a[1] + m[8];
+    const float dx = x / z - b[0];
+    const float dy = y / z - b[1];
+    return dx * dx + dy * dy > p.maxSqError;
+  }
+  // M r1 and M^T r2: the gradients of the constraint r2^T M r1 w.r.t. r2, r1.
+  const float e0 = m[0] * a[0] + m[1] * a[1] + m[2] * a[2];
+  const float e1 = m[3] * a[0] + m[4] * a[1] + m[5] * a[2];
+  const float e2 = m[6] * a[0] + m[7] * a[1] + m[8] * a[2];
+  const float t0 = m[0] * b[0] + m[3] * b[1] + m[6] * b[2];
+  const float t1 = m[1] * b[0] + m[4] * b[1] + m[7] * b[2];
+  const float t2 = m[2] * b[0] + m[5] * b[1] + m[8] * b[2];
+  const float num = b[0] * e0 + b[1] * e1 + b[2] * e2;
+  // Chained into pixel space through each side's Jacobian (row-major 3x2).
+  const float gx1 = a[3] * t0 + a[5] * t1 + a[7] * t2;
+  const float gy1 = a[4] * t0 + a[6] * t1 + a[8] * t2;
+  const float gx2 = b[3] * e0 + b[5] * e1 + b[7] * e2;
+  const float gy2 = b[4] * e0 + b[6] * e1 + b[8] * e2;
+  const float den = gx1 * gx1 + gy1 * gy1 + gx2 * gx2 + gy2 * gy2;
+  if (den == 0.0f && p.type == kGemmGuideEssential) return true;
+  return num * num > p.maxSqError * den;
+}
+
+__global__ void GuideMaskTile(float* __restrict__ sim, int n1, int tw,
+                              int tileOff, const float* __restrict__ g1,
+                              const float* __restrict__ g2, GuideParams p,
+                              const float* __restrict__ rowSqNorm,
+                              const float* __restrict__ colSqNorm) {
+  const size_t total = (size_t)n1 * tw;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total;
+       i += (size_t)gridDim.x * blockDim.x) {
+    const int q = (int)(i / tw);
+    const int c = tileOff + (int)(i % tw);
+    if (GuideRejects(g1 + (size_t)q * kGemmGuideStride,
+                     g2 + (size_t)c * kGemmGuideStride, p)) {
+      // rowSqNorm == nullptr selects kAngular, as in RowTop2Update.
+      sim[i] = rowSqNorm
+                   ? 0.5f * (rowSqNorm[q] + colSqNorm[c] - 262144.0f)
+                   : 0.0f;
+    }
+  }
+}
+
 __global__ void InitTop2(int n, float* best, float* second, int* idx,
                         int* idx2) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -205,7 +270,9 @@ struct GemmMatcherContext {
   float *d1Sq = nullptr, *d2Sq = nullptr;
   unsigned char *d1U8 = nullptr, *d2U8 = nullptr;
   int *dIdx = nullptr, *dIdx2 = nullptr, *dColIdx = nullptr;
-  int cap1 = 0, cap2 = 0, capTile = 0;
+  // Per-descriptor geometry of a guided pass, allocated on its first use.
+  float *dGeom1 = nullptr, *dGeom2 = nullptr;
+  int cap1 = 0, cap2 = 0, capTile = 0, capGeom1 = 0, capGeom2 = 0;
   int device = -1;  // where the handle and buffers live
 
   GemmMatcherContext() = default;
@@ -225,8 +292,26 @@ struct GemmMatcherContext {
     Release(&dColSecond); Release(&d1Sq); Release(&d2Sq);
     Release(&d1U8); Release(&d2U8);
     Release(&dIdx); Release(&dIdx2); Release(&dColIdx);
+    Release(&dGeom1); Release(&dGeom2);
     if (blas) { cublasDestroy(blas); blas = nullptr; }
-    cap1 = cap2 = capTile = 0;
+    cap1 = cap2 = capTile = capGeom1 = capGeom2 = 0;
+  }
+
+  // Sized like the descriptor buffers (cap1, cap2), so a matcher that reserved
+  // those up front allocates the geometry once.
+  void ReserveGeom() {
+    if (capGeom1 < cap1) {
+      Release(&dGeom1); capGeom1 = 0;
+      safeCall(cudaMalloc(&dGeom1,
+                          (size_t)cap1 * kGemmGuideStride * sizeof(float)));
+      capGeom1 = cap1;
+    }
+    if (capGeom2 < cap2) {
+      Release(&dGeom2); capGeom2 = 0;
+      safeCall(cudaMalloc(&dGeom2,
+                          (size_t)cap2 * kGemmGuideStride * sizeof(float)));
+      capGeom2 = cap2;
+    }
   }
 
   void Reserve(int n1, int n2, int tile) {
@@ -281,7 +366,8 @@ void Download(std::vector<T>& dst, const T* src, int n) {
 // Everything after the upload: the reductions, then the download of their
 // results.
 void ReduceUploaded(GemmMatcherContext& ctx, int n1, int n2, int distanceType,
-                    bool columns, GemmTop2& rows, GemmTop2& cols) {
+                    bool columns, GemmTop2& rows, GemmTop2& cols,
+                    const GemmGuide* guide) {
   const bool angular_mode = (distanceType == kGemmDistanceAngular);
   const int TILE = 512;
   float *d1 = ctx.d1, *d2 = ctx.d2, *dSim = ctx.dSim;
@@ -292,6 +378,13 @@ void ReduceUploaded(GemmMatcherContext& ctx, int n1, int n2, int distanceType,
 
   cublasHandle_t hb = ctx.blas;
   const float one = 1.f, zero = 0.f;
+
+  GuideParams guideParams = {};
+  if (guide) {
+    for (int k = 0; k < 9; k++) guideParams.m[k] = guide->model[k];
+    guideParams.maxSqError = guide->maxSqError;
+    guideParams.type = guide->type;
+  }
 
   InitTop2<<<(n1 + 255) / 256, 256>>>(n1, dBest, dSecond, dIdx, dIdx2);
   // Squared norms drive the distance-ranked reduction key (see RowTop2Update).
@@ -311,6 +404,13 @@ void ReduceUploaded(GemmMatcherContext& ctx, int n1, int n2, int distanceType,
                             d2 + (size_t)off * 128, 128, d1, 128, &zero, dSim,
                             tw),
                 "cublasSgemm");
+    if (guide) {
+      const size_t total = (size_t)n1 * tw;
+      GuideMaskTile<<<(unsigned)((total + 255) / 256), 256>>>(
+          dSim, n1, tw, off, ctx.dGeom1, ctx.dGeom2, guideParams,
+          angular_mode ? nullptr : d1Sq, angular_mode ? nullptr : d2Sq);
+      checkMsg("GuideMaskTile launch failed");
+    }
     RowTop2Update<<<256, 256>>>(dSim, n1, tw, off,
                                 angular_mode ? nullptr : d2Sq, dBest, dSecond,
                                 dIdx, dIdx2);
@@ -370,7 +470,8 @@ void GemmMatcher::Reserve(int maxNumDescriptors) {
 
 void GemmMatcher::Top2(const unsigned char* h_desc1, int n1,
                        const unsigned char* h_desc2, int n2, int distanceType,
-                       bool columns, GemmTop2& rows, GemmTop2& cols) {
+                       bool columns, GemmTop2& rows, GemmTop2& cols,
+                       const GemmGuide* guide) {
   rows.Clear();
   cols.Clear();
   // A side without descriptors has no candidates; a zero-sized grid would fail.
@@ -379,8 +480,21 @@ void GemmMatcher::Top2(const unsigned char* h_desc1, int n1,
     throw std::invalid_argument("cusift: GemmMatcher::Top2 got a null "
                                 "descriptor pointer for a non-empty side");
   }
+  if (guide != nullptr &&
+      (guide->geom1 == nullptr || guide->geom2 == nullptr)) {
+    throw std::invalid_argument("cusift: GemmMatcher::Top2 got a guide "
+                                "without per-descriptor geometry");
+  }
   GemmMatcherContext& ctx = Context();
   ctx.Reserve(n1, n2, 512);
+  if (guide != nullptr) {
+    ctx.ReserveGeom();
+    const size_t bytes = (size_t)kGemmGuideStride * sizeof(float);
+    safeCall(cudaMemcpy(ctx.dGeom1, guide->geom1, n1 * bytes,
+                        cudaMemcpyHostToDevice));
+    safeCall(cudaMemcpy(ctx.dGeom2, guide->geom2, n2 * bytes,
+                        cudaMemcpyHostToDevice));
+  }
   // 128 B per descriptor instead of 512 B. The widening then happens on the
   // device, where it is memory-bound noise beside the GEMM.
   safeCall(cudaMemcpy(ctx.d1U8, h_desc1, (size_t)n1 * 128, cudaMemcpyHostToDevice));
@@ -388,5 +502,5 @@ void GemmMatcher::Top2(const unsigned char* h_desc1, int n1,
   WidenU8<<<256, 256>>>(ctx.d1U8, n1, 128, ctx.d1);
   WidenU8<<<256, 256>>>(ctx.d2U8, n2, 128, ctx.d2);
   checkMsg("WidenU8 launch failed");
-  ReduceUploaded(ctx, n1, n2, distanceType, columns, rows, cols);
+  ReduceUploaded(ctx, n1, n2, distanceType, columns, rows, cols, guide);
 }

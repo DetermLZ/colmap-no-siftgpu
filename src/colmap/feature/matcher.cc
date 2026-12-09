@@ -159,8 +159,6 @@ bool FeatureMatchingOptions::Check() const {
                       "setting the feature matcher type to SIFT_BRUTEFORCE.";
         return false;
       }
-      // Not supported by CUSIFT_GEMM.
-      CHECK_OPTION(!guided_matching);
       return THROW_CHECK_NOTNULL(sift)->Check() &&
              THROW_CHECK_NOTNULL(cusift)->Check();
 #endif

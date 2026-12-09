@@ -25,6 +25,43 @@ enum GemmDistanceType { kGemmDistanceL2 = 0, kGemmDistanceAngular = 1 };
 
 struct GemmMatcherContext;
 
+// Geometric filter for guided matching: a candidate pair whose residual under
+// `model` exceeds maxSqError is kept as a candidate at the worst possible
+// distance (squared L2 distance 512^2 under kL2, inner product 0 under
+// kAngular), as COLMAP's CPU guided matcher does (sift.cc,
+// ComputeSiftDistanceMatrix), so it can neither win nor tighten the ratio
+// test of a pair that passes.
+//
+//   kGemmGuideEssential   - squared tangent Sampson error of the two rays
+//                           under the essential matrix, in squared pixels. A
+//                           vanishing denominator rejects the pair.
+//   kGemmGuideFundamental - squared Sampson error of the two pixels under the
+//                           fundamental matrix.
+//   kGemmGuideHomography  - squared distance between model * pixel1 and
+//                           pixel2.
+//
+// Residuals are evaluated in fp32 on the device.
+enum GemmGuideType {
+  kGemmGuideEssential = 0,
+  kGemmGuideFundamental = 1,
+  kGemmGuideHomography = 2
+};
+
+// Floats per descriptor in GemmGuide::geom1 / geom2:
+//   [0..2] ray: the unit bearing (essential), or the pixel (x, y, 1)
+//   [3..8] d ray / d pixel, row-major 3x2 (read by the two epipolar types;
+//          for the fundamental matrix it is [1 0; 0 1; 0 0])
+//   [9]    0 rejects every pair of this descriptor, anything else keeps it
+enum { kGemmGuideStride = 10 };
+
+struct GemmGuide {
+  int type = kGemmGuideFundamental;
+  float model[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};  // row-major 3x3
+  float maxSqError = 0.0f;
+  const float* geom1 = nullptr;  // n1 x kGemmGuideStride
+  const float* geom2 = nullptr;  // n2 x kGemmGuideStride
+};
+
 // Top-2 candidates per query descriptor, as reduction keys: the raw inner
 // product q.c under kAngular, and 2 q.c - |c|^2 under kL2 (so the squared
 // distance is sqNorm - key). A missing candidate has key -FLT_MAX, and
@@ -76,10 +113,12 @@ class GemmMatcher {
   // outputs and fills them (their contents are unspecified if it throws); an
   // empty side launches nothing. A descriptor pointer must be non-null when its
   // side is non-empty. Ranking follows distanceType (see above); accepting a
-  // match from the result is up to the caller.
+  // match from the result is up to the caller. With `guide`, pairs that fail
+  // its geometric test are demoted to the worst distance (see GemmGuide).
   void Top2(const unsigned char* h_desc1, int n1,
             const unsigned char* h_desc2, int n2, int distanceType,
-            bool columns, GemmTop2& rows, GemmTop2& cols);
+            bool columns, GemmTop2& rows, GemmTop2& cols,
+            const GemmGuide* guide = nullptr);
 
  private:
   GemmMatcherContext& Context();
