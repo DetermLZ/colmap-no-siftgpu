@@ -60,7 +60,6 @@
         "cuda": {
             "description": "Build with CUDA support.",
             "dependencies": [
-                "glew",
                 "cuda"
             ]
         },

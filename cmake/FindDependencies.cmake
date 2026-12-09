@@ -84,10 +84,14 @@ if(NOT TARGET SQLite3::SQLite3 AND TARGET SQLite::SQLite3)
     add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
 endif()
 
-set(OpenGL_GL_PREFERENCE GLVND)
-find_package(OpenGL ${COLMAP_FIND_TYPE})
+# Without SiftGPU, OpenGL and Glew are only needed by the GUI. A headless build
+# then has no dependency on the system's OpenGL libraries.
+if(GUI_ENABLED)
+    set(OpenGL_GL_PREFERENCE GLVND)
+    find_package(OpenGL ${COLMAP_FIND_TYPE})
 
-find_package(Glew ${COLMAP_FIND_TYPE})
+    find_package(Glew ${COLMAP_FIND_TYPE})
+endif()
 
 find_package(Git)
 
