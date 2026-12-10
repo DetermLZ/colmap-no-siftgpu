@@ -1,0 +1,193 @@
+name: Package cusift (Windows)
+
+# Builds the Windows command-line package of this fork: CUDA 13.0, cusift,
+# no GUI/CGAL/LSD/ONNX and no SuiteSparse (no GPL code). Started by hand only.
+# The runner has no GPU, so the GPU path is compiled but not exercised here.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: windows-2022 CUDA 13.0
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      CUDA_VERSION: 13.0.2
+      PACKAGE_NAME: colmap-4.2.1-cusift.3-x64-windows-cuda13
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-archives
+      VCPKG_DISABLE_METRICS: 1
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-archives
+          key: vcpkg-x64-windows-release-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg/ports/**') }}
+          restore-keys: vcpkg-x64-windows-release-
+
+      - name: Install CUDA
+        uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76  # v0.2.35
+        id: cuda-toolkit
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          # The compiler pieces of CUDA 13 (nvcc, crt, nvvm, nvptxcompiler),
+          # Thrust, the runtime, and what COLMAP and cusift link: cuRAND,
+          # NVRTC and cuBLAS.
+          sub-packages: '["nvcc", "crt", "nvvm", "nvptxcompiler", "thrust", "nvtx", "cudart", "curand", "curand_dev", "nvrtc_dev", "cublas", "cublas_dev"]'
+          method: 'network'
+
+      - name: Setup vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          $baseline = (Get-Content -Raw vcpkg-configuration.json | ConvertFrom-Json).'default-registry'.baseline
+          git clone https://github.com/microsoft/vcpkg "${{ github.workspace }}\vcpkg"
+          cd "${{ github.workspace }}\vcpkg"
+          git checkout $baseline
+          ./bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          ./scripts/shell/enter_vs_dev_shell.ps1
+          cd "${{ github.workspace }}"
+          $cuda = "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
+          $vs = & "${Env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $env:PATH = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;" + $env:PATH
+          cl 2>&1 | Select-Object -First 1
+          cmake --version | Select-Object -First 1
+          & "$cuda\bin\nvcc.exe" --version | Select-Object -Last 2
+          New-Item -ItemType Directory -Force build | Out-Null
+          cd build
+          cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DTESTS_ENABLED=ON `
+            -DGUI_ENABLED=OFF -DCGAL_ENABLED=OFF -DLSD_ENABLED=OFF -DONNX_ENABLED=OFF `
+            -DSUITESPARSE_ENABLED=OFF `
+            -DCUDA_ENABLED=ON "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe" `
+            "-DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}\vcpkg\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-release -DVCPKG_USE_LEGACY_APPLOCAL=ON
+          if ($LASTEXITCODE) { throw "configure failed" }
+          ninja
+          if ($LASTEXITCODE) { throw "build failed" }
+
+      # No GPU on the runner: the cusift tests skip their GPU cases. A failure
+      # here is reported but does not stop the packaging.
+      - name: Run CPU-side tests
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cd build
+          ctest -R "optim|bundle_adjustment|rotation_averaging|cusift|feature/matcher|feature/extractor" --output-on-failure -j 4
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./scripts/shell/enter_vs_dev_shell.ps1
+          $src = "${{ github.workspace }}"
+          $build = "$src\build"
+          $cuda = "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
+          $pkg = "$src\pkg\$env:PACKAGE_NAME"
+          New-Item -ItemType Directory -Force "$pkg\bin", "$pkg\licenses" | Out-Null
+
+          Copy-Item "$build\src\colmap\exe\colmap.exe" "$pkg\bin"
+          # The DLLs vcpkg deployed next to the executable, without the test
+          # libraries.
+          Get-ChildItem "$build\src\colmap\exe\*.dll" |
+            Where-Object { $_.Name -notmatch '^(gmock|gtest)' } |
+            Copy-Item -Destination "$pkg\bin"
+
+          # The CUDA runtime DLLs colmap.exe imports, and cuBLASLt, which
+          # cuBLAS loads.
+          $cudaBins = @("$cuda\bin\x64", "$cuda\bin") | Where-Object { Test-Path $_ }
+          function Copy-CudaDll($name) {
+            foreach ($dir in $cudaBins) {
+              if (Test-Path "$dir\$name") { Copy-Item "$dir\$name" "$pkg\bin"; "copied CUDA: $name"; return }
+            }
+          }
+          $deps = (dumpbin /dependents "$pkg\bin\colmap.exe") -match '^\s+\S+\.dll$' | ForEach-Object { $_.Trim() }
+          "colmap.exe imports: " + ($deps -join ", ")
+          foreach ($d in $deps) { if (!(Test-Path "$pkg\bin\$d")) { Copy-CudaDll $d } }
+          if (Test-Path "$pkg\bin\cublas64_13.dll") { Copy-CudaDll "cublasLt64_13.dll" }
+          foreach ($d in $deps) { if (!(Test-Path "$pkg\bin\$d")) { "not bundled (system): $d" } }
+          if (!(Test-Path "$pkg\bin\cublas64_13.dll") -or !(Test-Path "$pkg\bin\cublasLt64_13.dll")) {
+            throw "cuBLAS DLLs missing from the package"
+          }
+          # This package must not contain SuiteSparse.
+          $gpl = Get-ChildItem "$pkg\bin" | Where-Object { $_.Name -match '^(cholmod|spqr|amd|camd|colamd|ccolamd|suitesparseconfig)\.dll$' }
+          if ($gpl) { throw "SuiteSparse DLLs in the package: $($gpl.Name -join ', ')" }
+
+          # Licences.
+          Copy-Item "$src\COPYING.txt" "$pkg\licenses\COLMAP-COPYING.txt"
+          foreach ($f in "LICENSE", "LICENSE.CudaSift", "LICENSE.VLFeat") {
+            Copy-Item "$src\src\thirdparty\cusift\$f" "$pkg\licenses\cusift-$f.txt"
+          }
+          Copy-Item "$src\src\thirdparty\VLFeat\LICENSE" "$pkg\licenses\VLFeat-LICENSE.txt"
+          Copy-Item "$src\src\thirdparty\PoissonRecon\LICENSE" "$pkg\licenses\PoissonRecon-LICENSE.txt"
+          Copy-Item "$build\_deps\faiss-src\LICENSE" "$pkg\licenses\faiss-LICENSE.txt"
+          Copy-Item "$build\_deps\poselib-src\LICENSE" "$pkg\licenses\PoseLib-LICENSE.txt"
+          Get-ChildItem "$build\vcpkg_installed\x64-windows-release\share" -Directory | ForEach-Object {
+            $c = Join-Path $_.FullName "copyright"
+            if ((Test-Path $c) -and ($_.Name -notmatch '^(gtest)$')) { Copy-Item $c "$pkg\licenses\$($_.Name)-copyright.txt" }
+          }
+          if (Test-Path "$cuda\EULA.txt") {
+            Copy-Item "$cuda\EULA.txt" "$pkg\licenses\NVIDIA-CUDA-EULA.txt"
+          } else {
+            # A partial toolkit install has no EULA.txt; NVIDIA publishes the
+            # same text with each redistributable component.
+            Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/LICENSE.txt" -OutFile "$pkg\licenses\NVIDIA-CUDA-EULA.txt"
+          }
+          if ((Get-Item "$pkg\licenses\NVIDIA-CUDA-EULA.txt").Length -lt 10000) { throw "NVIDIA EULA missing" }
+          if (Get-ChildItem "$pkg\licenses" | Where-Object { $_.Name -match 'suitesparse' }) { throw "SuiteSparse licence in the package" }
+
+          $nv = (& "$cuda\bin\nvcc.exe" --version | Select-String "V13[0-9.]*").Matches[0].Value
+          $commit = "${{ github.sha }}".Substring(0, 8)
+          @"
+          COLMAP 4.2.1 + cusift (with GPU guided matching), SiftGPU removed, built without SuiteSparse (no GPL code)
+          Source: https://github.com/DetermLZ/colmap-no-siftgpu branch cusift-4.2.1 commit $commit, built with -DSUITESPARSE_ENABLED=OFF
+          Built on a GitHub-hosted Windows Server 2022 runner with Visual Studio 2022 (MSVC $env:VCToolsVersion), CUDA $nv, dependencies from vcpkg
+          GPU targets: RTX 20/30/40/50 (sm_75, 86, 89, 120). Needs an NVIDIA driver that supports CUDA 13.0 for the GPU path.
+          No GUI, CGAL, LSD or ONNX. Runs on the CPU (SIFT / SIFT_BRUTEFORCE) without an NVIDIA GPU.
+          Requires the Microsoft Visual C++ Redistributable 2015-2022 (x64).
+          "@ -replace '(?m)^          ', '' | Set-Content "$pkg\BUILD_INFO.txt"
+          Get-Content "$pkg\BUILD_INFO.txt"
+
+          "files: " + (Get-ChildItem $pkg -Recurse -File).Count + ", size MB: " + [int]((Get-ChildItem $pkg -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+          "licences: " + (Get-ChildItem "$pkg\licenses").Count
+          (Get-ChildItem "$pkg\bin").Name -join " "
+
+      # From the package folder only, so missing DLLs show up. Without a GPU
+      # this covers start-up and the CPU SIFT path.
+      - name: Smoke test the package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $c = "${{ github.workspace }}\pkg\$env:PACKAGE_NAME\bin\colmap.exe"
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $first = & $c -h | Select-Object -First 1
+          $first
+          if ($first -notmatch "^COLMAP 4\.2\.1 .*with CUDA") { throw "colmap did not start from the package folder" }
+          & $c feature_extractor -h | Select-String "FeatureExtraction.type"
+          & $c exhaustive_matcher -h | Select-String "guided_matching"
+
+      - name: Create zip
+        shell: pwsh
+        run: |
+          cd "${{ github.workspace }}\pkg"
+          Compress-Archive -Path $env:PACKAGE_NAME -DestinationPath "$env:PACKAGE_NAME.zip" -Force
+          "zip MB: " + [int]((Get-Item "$env:PACKAGE_NAME.zip").Length / 1MB)
+          (Get-FileHash "$env:PACKAGE_NAME.zip" -Algorithm SHA256).Hash.ToLower()
+
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: ${{ github.workspace }}\pkg\${{ env.PACKAGE_NAME }}.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
