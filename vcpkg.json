@@ -15,9 +15,9 @@
         {
             "name": "ceres",
             "features": [
+                "eigensparse",
                 "lapack",
-                "schur",
-                "suitesparse"
+                "schur"
             ]
         },
         "eigen3",
@@ -78,6 +78,17 @@
                 "glew",
                 "qtbase",
                 "qtsvg"
+            ]
+        },
+        "suitesparse": {
+            "description": "Use SuiteSparse (CHOLMOD, SPQR) in Ceres and COLMAP. Brings in GPL code.",
+            "dependencies": [
+                {
+                    "name": "ceres",
+                    "features": [
+                        "suitesparse"
+                    ]
+                }
             ]
         },
         "cgal": {

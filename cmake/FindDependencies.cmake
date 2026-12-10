@@ -95,7 +95,13 @@ endif()
 
 find_package(Git)
 
-find_package(CHOLMOD REQUIRED)
+# SuiteSparse's SPQR and CHOLMOD's supernodal module are GPL. Without it,
+# COLMAP and Ceres (built without its suitesparse feature) use Eigen's sparse
+# Cholesky.
+if(SUITESPARSE_ENABLED)
+    find_package(CHOLMOD REQUIRED)
+    list(APPEND COLMAP_COMPILE_DEFINITIONS COLMAP_SUITESPARSE_ENABLED)
+endif()
 
 # Ceres and glog expose gflags::gflags in their interface dependencies, but gflags
 # only defines the namespaced target when GFLAGS_USE_TARGET_NAMESPACE is ON. Bridge

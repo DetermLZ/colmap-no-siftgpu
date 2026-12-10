@@ -29,7 +29,9 @@
 
 #pragma once
 
+#ifdef COLMAP_SUITESPARSE_ENABLED
 #include <Eigen/CholmodSupport>
+#endif
 #include <Eigen/SparseCholesky>
 #include <Eigen/SparseCore>
 
@@ -40,6 +42,8 @@ namespace colmap {
 // tolerant) once supernodal reports the matrix is not positive definite.
 // Supernodal CHOLMOD aborts at the first non-positive pivot in a dense block,
 // which can trigger on mathematically PD but ill-conditioned systems.
+// Built without SuiteSparse (SUITESPARSE_ENABLED=OFF), it uses the simplicial
+// LDLT only.
 class SparseCholeskyWithFallbackSolver {
  public:
   // One-shot factorization (analyze + factorize).
@@ -53,9 +57,13 @@ class SparseCholeskyWithFallbackSolver {
   bool Solve(const Eigen::VectorXd& b, Eigen::VectorXd* x) const;
 
  private:
+#ifdef COLMAP_SUITESPARSE_ENABLED
   Eigen::CholmodSupernodalLLT<Eigen::SparseMatrix<double>> supernodal_;
-  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt_;
   bool use_ldlt_ = false;
+#else
+  bool use_ldlt_ = true;
+#endif
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt_;
 };
 
 }  // namespace colmap
